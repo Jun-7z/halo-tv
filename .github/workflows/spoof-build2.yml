@@ -1,0 +1,80 @@
+name: Build spoofed HaloTV
+
+on:
+  push:
+    branches: [ spoof-build2 ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download official source
+        run: |
+          set -euo pipefail
+          curl -fL -o src.zip https://github.com/Null9797/halo-tv/releases/download/v5.0-halo/HaloTV-5.0-source.zip
+          echo "1b08eb4e318f78a6ee3f804d6c5b9be15c7925370454fbba3057e56e9436484d  src.zip" | sha256sum -c -
+          mkdir -p src && unzip -q src.zip -d src
+
+      - name: Patch package name to com.dangbei.tvlauncher
+        run: |
+          set -euo pipefail
+          cd src
+          sed -i 's/applicationId = "app.halotv.launcher"/applicationId = "com.dangbei.tvlauncher"/' app/build.gradle.kts
+          sed -i 's/>app.halotv.launcher</>com.dangbei.tvlauncher</' app/src/main/res/values/halo_identity.xml app/src/independent/res/values/halo_identity.xml
+          grep -n 'com.dangbei.tvlauncher' app/build.gradle.kts app/src/main/res/values/halo_identity.xml app/src/independent/res/values/halo_identity.xml
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-36 build-tools;36.0.0'
+
+      - name: Generate keystore and patch HALO_CERT
+        run: |
+          set -euo pipefail
+          cd src
+          mkdir -p local
+          keytool -genkeypair -v -keystore local/halo.jks -storepass halopass -keypass halopass -alias halo -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=HaloTV Spoof Build, OU=Personal, O=Personal, L=NA, ST=NA, C=CN"
+          FP=$(keytool -exportcert -keystore local/halo.jks -storepass halopass -alias halo | sha256sum | cut -d' ' -f1)
+          echo "certificate sha256: $FP"
+          sed -i "s/ed28a19770dac5f926e7adf27224f05dd07d1a6dd54af89fc663bbcf102c41dd/$FP/" app/build.gradle.kts
+          grep -n 'HALO_CERT' app/build.gradle.kts
+          printf 'storeFile=halo.jks\nstorePassword=halopass\nkeyAlias=halo\nkeyPassword=halopass\n' > local/independent-signing.properties
+
+      - name: Build standard release
+        run: |
+          set -euo pipefail
+          cd src
+          chmod +x gradlew
+          ./gradlew --no-daemon :app:assembleStandardRelease
+
+      - name: Collect APK
+        id: apk
+        run: |
+          set -euo pipefail
+          APK=$(ls src/app/build/outputs/apk/standard/release/*.apk | head -1)
+          echo "path=$APK" >> "$GITHUB_OUTPUT"
+          ls -l "$APK"
+          sha256sum "$APK"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: halotv-spoof-tvlauncher
+          path: ${{ steps.apk.outputs.path }}
+
+      - name: Publish APK to branch apk-out
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/apk && mkdir -p /tmp/apk && cd /tmp/apk
+          git init -q -b apk-out
+          cp "$GITHUB_WORKSPACE/${{ steps.apk.outputs.path }}" HaloTV-5.0-spoof-tvlauncher.apk
+          git add .
+          git -c user.name="github-actions[bot]" -c user.email="github-actions[bot]@users.noreply.github.com" commit -q -m "HaloTV 5.0 spoofed as com.dangbei.tvlauncher"
+          git push -q -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" apk-out
